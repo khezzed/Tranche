@@ -14,7 +14,7 @@ from genlayer.types import *
 from genlayer.storage import TreeMap, allow as allow_storage
 
 
-MAX_WATERFALLS = 64
+MAX_ACTIVE_WATERFALLS = 64
 MAX_TRANCHES_PER_WATERFALL = 6
 MAX_SENIORITY_RANK = 100
 
@@ -31,13 +31,14 @@ MIN_REG_WINDOW_SEC = 20
 MAX_REG_WINDOW_SEC = 7 * 86400
 MIN_EVAL_WINDOW_SEC = 20
 MAX_EVAL_WINDOW_SEC = 7 * 86400
-EXPIRY_GRACE_SEC = 25
+EXPIRY_GRACE_SEC = 300
 
 WF_OPEN = "OPEN"
 WF_EVALUATING = "EVALUATING"
 WF_SETTLED = "SETTLED"
 WF_EXPIRED_REFUNDED = "EXPIRED_REFUNDED"
 
+TR_DEFINED = "DEFINED"
 TR_PENDING = "PENDING"
 TR_COMPLIANT = "COMPLIANT"
 TR_BREACHED = "BREACHED"
@@ -45,6 +46,7 @@ TR_UNCLEAR = "UNCLEAR"
 TR_FETCH_FAILED = "FETCH_FAILED"
 
 ALLOWED_VERDICTS = (TR_COMPLIANT, TR_BREACHED, TR_UNCLEAR)
+SLASHABLE_STATUSES = (TR_BREACHED, TR_UNCLEAR, TR_FETCH_FAILED)
 
 FETCH_OK = "OK"
 FETCH_NOT_FOUND = "NOT_FOUND"
@@ -72,6 +74,7 @@ FULL_ENVELOPE_KEYS = CORE_ENVELOPE_KEYS | frozenset({"verbatim_quote"})
 
 ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
 WHITESPACE_RE = re.compile(r"\s+")
 TAG_ESCAPE_RE = re.compile(r"</?\s*(?:UNTRUSTED_REPORT|COVENANT)\s*>", re.IGNORECASE)
 
@@ -85,10 +88,19 @@ def _validate_identifier(value: str, label: str) -> str:
     return cleaned
 
 
+def _validate_address_hex(value: str, label: str) -> Address:
+    cleaned = value.strip()
+    if not ADDR_RE.match(cleaned):
+        raise gl.vm.UserError(f"{label} must be a 0x-prefixed 40-hex address")
+    return Address(cleaned)
+
+
 def _validate_pinned_github_url(url: str) -> str:
     cleaned = url.strip()
     if not cleaned or len(cleaned) > MAX_URL_CHARS:
         raise gl.vm.UserError("report_url must be non-empty and <= 300 chars")
+    if any(ord(ch) <= 32 or ord(ch) == 127 for ch in cleaned):
+        raise gl.vm.UserError("report_url must not contain whitespace or control characters")
     parsed = urlparse(cleaned)
     if parsed.scheme.lower() != "https":
         raise gl.vm.UserError("report_url must use https")
@@ -98,6 +110,8 @@ def _validate_pinned_github_url(url: str) -> str:
         raise gl.vm.UserError("report_url must host on raw.githubusercontent.com")
     if parsed.query or parsed.fragment:
         raise gl.vm.UserError("report_url must not contain query or fragment")
+    if "//" in parsed.path:
+        raise gl.vm.UserError("report_url must not contain empty path segments")
     lower_path = parsed.path.lower()
     if "%2e" in lower_path or "%2f" in lower_path or "%5c" in lower_path or "\\" in parsed.path:
         raise gl.vm.UserError("report_url contains forbidden encoded path characters")
@@ -264,7 +278,7 @@ def _solve_waterfall_fn(
     Deterministic Priority Waterfall with Breach Subordination:
     1. Sort strictly by (seniority_rank ASC, tranche_id ASC).
     2. Only COMPLIANT tranches receive priority allocation: min(claim_cap_wei, remaining).
-    3. BREACHED / UNCLEAR / FETCH_FAILED / PENDING tranches are subordinated (0 payout).
+    3. BREACHED / UNCLEAR / FETCH_FAILED / PENDING / DEFINED tranches are subordinated (0 payout).
     4. Any unallocated pool returns to sponsor as residual_wei.
     """
     ordered = sorted(tranches, key=lambda t: (int(t["seniority_rank"]), str(t["tranche_id"])))
@@ -292,11 +306,14 @@ class WaterfallRecord:
     sponsor: Address
     pool_wei: u256
     tranche_bond_wei: u256
+    covenant_text: str
+    covenant_sha256: str
     registration_deadline_ts: u64
     eval_deadline_ts: u64
     expiry_unlock_ts: u64
     status: str
     tranche_ids_json: str
+    bonded_count: u64
     evaluated_count: u64
     compliant_count: u64
     breached_count: u64
@@ -320,6 +337,7 @@ class TrancheRecord:
     covenant_sha256: str
     report_url: str
     bond_wei: u256
+    bonded: bool
     status: str
     finalized: bool
     http_status: u64
@@ -331,7 +349,7 @@ class TrancheRecord:
 
 class Tranche(gl.contract.Contract):
     """
-    Covenant-Gated Priority Waterfall & Breach Subordination Engine on GenLayer.
+    Sponsor-Authorized Covenant-Gated Priority Waterfall & Breach Subordination Engine on GenLayer.
     """
 
     waterfalls: TreeMap[str, WaterfallRecord]
@@ -339,6 +357,7 @@ class Tranche(gl.contract.Contract):
     withdrawable_wei: TreeMap[Address, u256]
 
     waterfall_count: u64
+    active_waterfall_count: u64
     total_deposited_wei: u256
     total_locked_wei: u256
     total_withdrawable_wei: u256
@@ -346,6 +365,7 @@ class Tranche(gl.contract.Contract):
 
     def __init__(self) -> None:
         self.waterfall_count = 0
+        self.active_waterfall_count = 0
         self.total_deposited_wei = 0
         self.total_locked_wei = 0
         self.total_withdrawable_wei = 0
@@ -378,12 +398,13 @@ class Tranche(gl.contract.Contract):
         self,
         waterfall_id: str,
         title: str,
+        covenant_text: str,
         tranche_bond_wei: int,
         registration_window_sec: int,
         eval_window_sec: int,
     ) -> dict[str, typing.Any]:
-        if int(self.waterfall_count) >= MAX_WATERFALLS:
-            raise gl.vm.UserError(f"Maximum waterfalls ({MAX_WATERFALLS}) reached")
+        if int(self.active_waterfall_count) >= MAX_ACTIVE_WATERFALLS:
+            raise gl.vm.UserError(f"Maximum active waterfalls ({MAX_ACTIVE_WATERFALLS}) reached")
 
         wid = _validate_identifier(waterfall_id, "waterfall_id")
         if wid in self.waterfalls:
@@ -392,6 +413,10 @@ class Tranche(gl.contract.Contract):
         clean_title = title.strip()
         if not clean_title or len(clean_title) > MAX_TITLE_CHARS:
             raise gl.vm.UserError(f"title must be 1..{MAX_TITLE_CHARS} chars")
+
+        clean_cov = covenant_text.strip()
+        if not clean_cov or len(clean_cov) > MAX_COVENANT_CHARS:
+            raise gl.vm.UserError(f"covenant_text must be 1..{MAX_COVENANT_CHARS} chars")
 
         pool_wei = int(gl.message.value)
         if pool_wei <= 0:
@@ -407,17 +432,21 @@ class Tranche(gl.contract.Contract):
         reg_deadline = now_ts + int(registration_window_sec)
         eval_deadline = reg_deadline + int(eval_window_sec)
         expiry_unlock = eval_deadline + EXPIRY_GRACE_SEC
+        cov_sha = _sha256_hex(clean_cov.encode("utf-8"))
 
         self.waterfalls[wid] = WaterfallRecord(
             title=clean_title,
             sponsor=gl.message.sender_address,
             pool_wei=pool_wei,
             tranche_bond_wei=tranche_bond_wei,
+            covenant_text=clean_cov,
+            covenant_sha256=cov_sha,
             registration_deadline_ts=reg_deadline,
             eval_deadline_ts=eval_deadline,
             expiry_unlock_ts=expiry_unlock,
             status=WF_OPEN,
             tranche_ids_json="[]",
+            bonded_count=0,
             evaluated_count=0,
             compliant_count=0,
             breached_count=0,
@@ -431,6 +460,7 @@ class Tranche(gl.contract.Contract):
             settled_at_ts=0,
         )
         self.waterfall_count = int(self.waterfall_count) + 1
+        self.active_waterfall_count = int(self.active_waterfall_count) + 1
         self.total_deposited_wei = int(self.total_deposited_wei) + pool_wei
         self.total_locked_wei = int(self.total_locked_wei) + pool_wei
         self._assert_conservation()
@@ -439,67 +469,60 @@ class Tranche(gl.contract.Contract):
             "waterfall_id": wid,
             "status": WF_OPEN,
             "pool_wei": pool_wei,
+            "covenant_sha256": cov_sha,
             "registration_deadline_ts": reg_deadline,
             "eval_deadline_ts": eval_deadline,
             "expiry_unlock_ts": expiry_unlock,
         }
 
-    @gl.public.write.payable
-    def register_tranche(
+    @gl.public.write
+    def define_tranche(
         self,
         waterfall_id: str,
         tranche_id: str,
+        claimant_hex: str,
         seniority_rank: int,
         claim_cap_wei: int,
-        covenant_text: str,
-        report_url: str,
     ) -> dict[str, typing.Any]:
+        """Sponsor-only: authorize a tranche slot with fixed claimant, seniority rank, and claim cap."""
         wid, wf = self._get_wf_or_raise(waterfall_id)
+        if gl.message.sender_address != wf.sponsor:
+            raise gl.vm.UserError("Only sponsor can define tranche slots")
         if wf.status != WF_OPEN:
-            raise gl.vm.UserError("Waterfall is not OPEN for tranche registration")
+            raise gl.vm.UserError("Waterfall is not OPEN for tranche definition")
         if _current_timestamp_sec() > int(wf.registration_deadline_ts):
             raise gl.vm.UserError("Registration window has closed")
 
         tid = _validate_identifier(tranche_id, "tranche_id")
+        claimant = _validate_address_hex(claimant_hex, "claimant_hex")
         if seniority_rank < 1 or seniority_rank > MAX_SENIORITY_RANK:
             raise gl.vm.UserError(f"seniority_rank must be in [1, {MAX_SENIORITY_RANK}]")
         if claim_cap_wei <= 0:
             raise gl.vm.UserError("claim_cap_wei must be > 0")
 
-        clean_cov = covenant_text.strip()
-        if not clean_cov or len(clean_cov) > MAX_COVENANT_CHARS:
-            raise gl.vm.UserError(f"covenant_text must be 1..{MAX_COVENANT_CHARS} chars")
-
-        pinned_url = _validate_pinned_github_url(report_url)
         tranche_ids: list[str] = json.loads(wf.tranche_ids_json)
         if len(tranche_ids) >= MAX_TRANCHES_PER_WATERFALL:
             raise gl.vm.UserError(f"Maximum {MAX_TRANCHES_PER_WATERFALL} tranches reached")
 
         tkey = self._tranche_key(wid, tid)
         if tkey in self.tranches:
-            raise gl.vm.UserError(f"Tranche '{tid}' already registered")
+            raise gl.vm.UserError(f"Tranche '{tid}' already defined")
 
         for existing_tid in tranche_ids:
             ex = self.tranches[self._tranche_key(wid, existing_tid)]
             if int(ex.seniority_rank) == int(seniority_rank):
                 raise gl.vm.UserError(f"Seniority rank {seniority_rank} already taken")
 
-        required_bond = int(wf.tranche_bond_wei)
-        if int(gl.message.value) != required_bond:
-            raise gl.vm.UserError(
-                f"Exact tranche bond required: expected {required_bond}, got {int(gl.message.value)}"
-            )
-
-        cov_sha = _sha256_hex(clean_cov.encode("utf-8"))
         self.tranches[tkey] = TrancheRecord(
-            claimant=gl.message.sender_address,
+            claimant=claimant,
             seniority_rank=seniority_rank,
             claim_cap_wei=claim_cap_wei,
-            covenant_text=clean_cov,
-            covenant_sha256=cov_sha,
-            report_url=pinned_url,
-            bond_wei=required_bond,
-            status=TR_PENDING,
+            covenant_text=wf.covenant_text,
+            covenant_sha256=wf.covenant_sha256,
+            report_url="",
+            bond_wei=0,
+            bonded=False,
+            status=TR_DEFINED,
             finalized=False,
             http_status=0,
             last_fetch_status="",
@@ -510,6 +533,56 @@ class Tranche(gl.contract.Contract):
 
         tranche_ids.append(tid)
         wf.tranche_ids_json = json.dumps(tranche_ids, separators=(",", ":"))
+        self.waterfalls[wid] = wf
+
+        return {
+            "waterfall_id": wid,
+            "tranche_id": tid,
+            "claimant": claimant.as_hex,
+            "seniority_rank": seniority_rank,
+            "claim_cap_wei": claim_cap_wei,
+            "covenant_sha256": wf.covenant_sha256,
+        }
+
+    @gl.public.write.payable
+    def submit_tranche_report(
+        self,
+        waterfall_id: str,
+        tranche_id: str,
+        report_url: str,
+    ) -> dict[str, typing.Any]:
+        """Designated claimant-only: post exact bond and attach commit-pinned compliance report."""
+        wid, wf = self._get_wf_or_raise(waterfall_id)
+        if wf.status != WF_OPEN:
+            raise gl.vm.UserError("Waterfall is not OPEN for tranche report submission")
+        if _current_timestamp_sec() > int(wf.registration_deadline_ts):
+            raise gl.vm.UserError("Registration window has closed")
+
+        tid = _validate_identifier(tranche_id, "tranche_id")
+        tkey = self._tranche_key(wid, tid)
+        if tkey not in self.tranches:
+            raise gl.vm.UserError(f"Tranche '{tid}' is not defined by sponsor")
+
+        tr = self.tranches[tkey]
+        if gl.message.sender_address != tr.claimant:
+            raise gl.vm.UserError("Only the sponsor-designated claimant can submit this tranche report")
+        if tr.bonded:
+            raise gl.vm.UserError(f"Tranche '{tid}' report already submitted")
+
+        pinned_url = _validate_pinned_github_url(report_url)
+        required_bond = int(wf.tranche_bond_wei)
+        if int(gl.message.value) != required_bond:
+            raise gl.vm.UserError(
+                f"Exact tranche bond required: expected {required_bond}, got {int(gl.message.value)}"
+            )
+
+        tr.report_url = pinned_url
+        tr.bond_wei = required_bond
+        tr.bonded = True
+        tr.status = TR_PENDING
+        self.tranches[tkey] = tr
+
+        wf.bonded_count = int(wf.bonded_count) + 1
         wf.total_deposited_wei = int(wf.total_deposited_wei) + required_bond
         self.waterfalls[wid] = wf
 
@@ -520,9 +593,9 @@ class Tranche(gl.contract.Contract):
         return {
             "waterfall_id": wid,
             "tranche_id": tid,
-            "seniority_rank": seniority_rank,
-            "claim_cap_wei": claim_cap_wei,
-            "covenant_sha256": cov_sha,
+            "claimant": tr.claimant.as_hex,
+            "report_url": pinned_url,
+            "bond_wei": required_bond,
         }
 
     @gl.public.write
@@ -534,16 +607,27 @@ class Tranche(gl.contract.Contract):
         now_ts = _current_timestamp_sec()
         if now_ts > int(wf.eval_deadline_ts):
             raise gl.vm.UserError("Evaluation deadline has passed; call expire_waterfall")
-        if now_ts < int(wf.registration_deadline_ts) and gl.message.sender_address != wf.sponsor:
-            raise gl.vm.UserError("Only sponsor can freeze before registration_deadline_ts")
 
         tranche_ids: list[str] = json.loads(wf.tranche_ids_json)
-        if len(tranche_ids) < 2:
-            raise gl.vm.UserError("At least 2 tranches required before freezing")
+        if now_ts <= int(wf.registration_deadline_ts):
+            if gl.message.sender_address != wf.sponsor:
+                raise gl.vm.UserError("Only sponsor can freeze before registration_deadline_ts")
+            if int(wf.bonded_count) < len(tranche_ids):
+                raise gl.vm.UserError(
+                    "All defined tranches must submit reports before early freeze"
+                )
+
+        if int(wf.bonded_count) < 2:
+            raise gl.vm.UserError("At least 2 bonded tranches required before freezing")
 
         wf.status = WF_EVALUATING
         self.waterfalls[wid] = wf
-        return {"waterfall_id": wid, "status": WF_EVALUATING, "tranche_count": len(tranche_ids)}
+        return {
+            "waterfall_id": wid,
+            "status": WF_EVALUATING,
+            "tranche_count": len(tranche_ids),
+            "bonded_count": int(wf.bonded_count),
+        }
 
     @gl.public.write
     def evaluate_tranche(self, waterfall_id: str, tranche_id: str) -> dict[str, typing.Any]:
@@ -559,6 +643,8 @@ class Tranche(gl.contract.Contract):
             raise gl.vm.UserError(f"Tranche '{tid}' not found")
 
         tr = self.tranches[tkey]
+        if not tr.bonded:
+            raise gl.vm.UserError(f"Tranche '{tid}' has not submitted a bonded report")
         if tr.finalized:
             raise gl.vm.UserError(f"Tranche '{tid}' already finalized as {tr.status}")
 
@@ -738,7 +824,7 @@ class Tranche(gl.contract.Contract):
         tr_inputs: list[dict[str, typing.Any]] = []
         for tid in tranche_ids:
             tr = self.tranches[self._tranche_key(wid, tid)]
-            if not tr.finalized:
+            if tr.bonded and not tr.finalized:
                 all_finalized = False
             tr_inputs.append(
                 {
@@ -751,7 +837,7 @@ class Tranche(gl.contract.Contract):
 
         if not all_finalized and now_ts <= int(wf.eval_deadline_ts):
             raise gl.vm.UserError(
-                "All tranches must be finalized (or past eval_deadline_ts) before settling"
+                "All bonded tranches must be finalized (or past eval_deadline_ts) before settling"
             )
 
         allocations, subordinated, residual = _solve_waterfall_fn(int(wf.pool_wei), tr_inputs)
@@ -766,17 +852,17 @@ class Tranche(gl.contract.Contract):
             tr.allocated_wei = alloc
             self.tranches[tkey] = tr
 
+            if not tr.bonded:
+                continue
             if tr.status == TR_COMPLIANT:
                 payout = alloc + bond
                 self._credit_withdrawable(tr.claimant, payout)
                 total_credited += payout
-            elif tr.status in (TR_BREACHED, TR_UNCLEAR, TR_FETCH_FAILED):
-                # Subordinated breach/injection/broken-URL tranche: bond slashed to sponsor
+            elif tr.status in SLASHABLE_STATUSES:
                 self._credit_withdrawable(wf.sponsor, bond)
                 slashed_bonds += bond
                 total_credited += bond
             else:
-                # Unevaluated PENDING past eval_deadline_ts: refund bond honestly
                 self._credit_withdrawable(tr.claimant, bond)
                 total_credited += bond
 
@@ -789,6 +875,7 @@ class Tranche(gl.contract.Contract):
 
         self.total_locked_wei = int(self.total_locked_wei) - int(wf.total_deposited_wei)
         self.total_withdrawable_wei = int(self.total_withdrawable_wei) + total_credited
+        self.active_waterfall_count = int(self.active_waterfall_count) - 1
         self._assert_conservation()
 
         wf.status = WF_SETTLED
@@ -823,30 +910,41 @@ class Tranche(gl.contract.Contract):
                 raise gl.vm.UserError("EVALUATING waterfall cannot expire before expiry_unlock_ts")
 
         tranche_ids: list[str] = json.loads(wf.tranche_ids_json)
-        total_refunded = int(wf.pool_wei)
-        self._credit_withdrawable(wf.sponsor, total_refunded)
+        total_distributed = int(wf.pool_wei)
+        slashed_bonds = 0
+        self._credit_withdrawable(wf.sponsor, int(wf.pool_wei))
 
         for tid in tranche_ids:
             tr = self.tranches[self._tranche_key(wid, tid)]
             bond = int(tr.bond_wei)
-            self._credit_withdrawable(tr.claimant, bond)
-            total_refunded += bond
+            if not tr.bonded or bond == 0:
+                continue
+            if tr.status in SLASHABLE_STATUSES:
+                # Preserve slashing for already-finalized breached/unclear/broken-URL tranches
+                self._credit_withdrawable(wf.sponsor, bond)
+                slashed_bonds += bond
+            else:
+                self._credit_withdrawable(tr.claimant, bond)
+            total_distributed += bond
 
-        if total_refunded != int(wf.total_deposited_wei):
+        if total_distributed != int(wf.total_deposited_wei):
             raise gl.vm.UserError("Waterfall expiry conservation invariant violated")
 
         self.total_locked_wei = int(self.total_locked_wei) - int(wf.total_deposited_wei)
-        self.total_withdrawable_wei = int(self.total_withdrawable_wei) + total_refunded
+        self.total_withdrawable_wei = int(self.total_withdrawable_wei) + total_distributed
+        self.active_waterfall_count = int(self.active_waterfall_count) - 1
         self._assert_conservation()
 
         wf.status = WF_EXPIRED_REFUNDED
+        wf.slashed_bonds_wei = slashed_bonds
         wf.settled_at_ts = now_ts
         self.waterfalls[wid] = wf
 
         return {
             "waterfall_id": wid,
             "status": WF_EXPIRED_REFUNDED,
-            "total_refunded_wei": total_refunded,
+            "total_refunded_wei": total_distributed,
+            "slashed_bonds_wei": slashed_bonds,
         }
 
     @gl.public.write
@@ -873,11 +971,13 @@ class Tranche(gl.contract.Contract):
             "sponsor": wf.sponsor.as_hex,
             "pool_wei": int(wf.pool_wei),
             "tranche_bond_wei": int(wf.tranche_bond_wei),
+            "covenant_sha256": wf.covenant_sha256,
             "registration_deadline_ts": int(wf.registration_deadline_ts),
             "eval_deadline_ts": int(wf.eval_deadline_ts),
             "expiry_unlock_ts": int(wf.expiry_unlock_ts),
             "status": wf.status,
             "tranche_ids": json.loads(wf.tranche_ids_json),
+            "bonded_count": int(wf.bonded_count),
             "evaluated_count": int(wf.evaluated_count),
             "compliant_count": int(wf.compliant_count),
             "breached_count": int(wf.breached_count),
@@ -908,6 +1008,7 @@ class Tranche(gl.contract.Contract):
             "covenant_sha256": tr.covenant_sha256,
             "report_url": tr.report_url,
             "bond_wei": int(tr.bond_wei),
+            "bonded": tr.bonded,
             "status": tr.status,
             "finalized": tr.finalized,
             "http_status": int(tr.http_status),
@@ -929,6 +1030,7 @@ class Tranche(gl.contract.Contract):
         withdrawn = int(self.total_withdrawn_wei)
         return {
             "waterfall_count": int(self.waterfall_count),
+            "active_waterfall_count": int(self.active_waterfall_count),
             "total_deposited_wei": deposited,
             "total_locked_wei": locked,
             "total_withdrawable_wei": withdrawable,

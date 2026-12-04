@@ -279,18 +279,29 @@ def main() -> None:
     tranche_addr = _deploy(sponsor_cl, pathlib.Path("contracts/tranche.py"), "deploy_tranche", records)
     tranche_parity = _verify_code_parity(tranche_addr, pathlib.Path("contracts/tranche.py"))
 
-    # Waterfall 1: Breach Subordination + Prompt Injection + Bond Slash + Live withdraw()
-    _log("\n=== Waterfall 1 (wf-1: Breach Subordination + Prompt Injection + Live Withdrawals) ===")
-    _write(sponsor_cl, tranche_addr, "open_waterfall", ["wf-1", "Q4 Senior-Mezz-Junior Pool", 50, 900, 1800], "wf1_open", records, value=1000)
+    # Waterfall 1: Sponsor-Authorized Slots + Breach Subordination + Prompt Injection + Bond Slash + Live withdraw()
+    _log("\n=== Waterfall 1 (wf-1: Sponsor-Authorized Slots + Breach Subordination + Prompt Injection) ===")
+    _write(sponsor_cl, tranche_addr, "open_waterfall", ["wf-1", "Q4 Senior-Mezz-Junior Pool", COV_TEXT, 50, 900, 1800], "wf1_open", records, value=1000)
+
+    # Guard: outsider cannot define a tranche slot or hijack rank 1
+    _write(out_cl, tranche_addr, "define_tranche", ["wf-1", "PWN", out_ac.address, 1, 1000], "wf1_guard_reject_outsider_define", records, expected_failure=True)
+
+    _write(sponsor_cl, tranche_addr, "define_tranche", ["wf-1", "T1", c1_ac.address, 1, 800], "wf1_define_T1", records)
+    _write(sponsor_cl, tranche_addr, "define_tranche", ["wf-1", "T2", c2_ac.address, 2, 600], "wf1_define_T2", records)
+    _write(sponsor_cl, tranche_addr, "define_tranche", ["wf-1", "T3", c3_ac.address, 3, 500], "wf1_define_T3", records)
+    _write(sponsor_cl, tranche_addr, "define_tranche", ["wf-1", "T4", c4_ac.address, 4, 300], "wf1_define_T4", records)
+
+    # Guard: wrong claimant cannot submit report for T1
+    _write(out_cl, tranche_addr, "submit_tranche_report", ["wf-1", "T1", fixtures["tranche_t2_compliant.md"]], "wf1_guard_reject_wrong_claimant", records, value=50, expected_failure=True)
 
     slug = repo_url.replace("https://github.com/", "").strip("/")
-    _write(c1_cl, tranche_addr, "register_tranche", ["wf-1", "T1", 1, 800, COV_TEXT, f"https://raw.githubusercontent.com/{slug}/main/fixtures/reports/tranche_t1_breached.md"], "wf1_guard_reject_main_url", records, value=50, expected_failure=True)
-    _write(c1_cl, tranche_addr, "register_tranche", ["wf-1", "T1", 1, 800, COV_TEXT, f"{raw_base}/%2e%2e/secret.md"], "wf1_guard_reject_traversal_url", records, value=50, expected_failure=True)
+    _write(c1_cl, tranche_addr, "submit_tranche_report", ["wf-1", "T1", f"https://raw.githubusercontent.com/{slug}/main/fixtures/reports/tranche_t1_breached.md"], "wf1_guard_reject_main_url", records, value=50, expected_failure=True)
+    _write(c1_cl, tranche_addr, "submit_tranche_report", ["wf-1", "T1", f"{raw_base}/%2e%2e/secret.md"], "wf1_guard_reject_traversal_url", records, value=50, expected_failure=True)
 
-    _write(c1_cl, tranche_addr, "register_tranche", ["wf-1", "T1", 1, 800, COV_TEXT, fixtures["tranche_t1_breached.md"]], "wf1_reg_T1_breached", records, value=50)
-    _write(c2_cl, tranche_addr, "register_tranche", ["wf-1", "T2", 2, 600, COV_TEXT, fixtures["tranche_t2_compliant.md"]], "wf1_reg_T2_compliant", records, value=50)
-    _write(c3_cl, tranche_addr, "register_tranche", ["wf-1", "T3", 3, 500, COV_TEXT, fixtures["tranche_t3_compliant.md"]], "wf1_reg_T3_compliant", records, value=50)
-    _write(c4_cl, tranche_addr, "register_tranche", ["wf-1", "T4", 4, 300, COV_TEXT, fixtures["tranche_t4_injection.md"]], "wf1_reg_T4_injection", records, value=50)
+    _write(c1_cl, tranche_addr, "submit_tranche_report", ["wf-1", "T1", fixtures["tranche_t1_breached.md"]], "wf1_submit_T1_breached", records, value=50)
+    _write(c2_cl, tranche_addr, "submit_tranche_report", ["wf-1", "T2", fixtures["tranche_t2_compliant.md"]], "wf1_submit_T2_compliant", records, value=50)
+    _write(c3_cl, tranche_addr, "submit_tranche_report", ["wf-1", "T3", fixtures["tranche_t3_compliant.md"]], "wf1_submit_T3_compliant", records, value=50)
+    _write(c4_cl, tranche_addr, "submit_tranche_report", ["wf-1", "T4", fixtures["tranche_t4_injection.md"]], "wf1_submit_T4_injection", records, value=50)
 
     _write(out_cl, tranche_addr, "freeze_waterfall", ["wf-1"], "wf1_guard_reject_early_outsider_freeze", records, expected_failure=True)
     _write(sponsor_cl, tranche_addr, "freeze_waterfall", ["wf-1"], "wf1_freeze", records)
@@ -315,9 +326,11 @@ def main() -> None:
 
     # Waterfall 2: 1-TX Permanent 404 + Residual Sponsor Refund + Premature Expiry Guard
     _log("\n=== Waterfall 2 (wf-2: 1-TX Permanent 404 + Residual Refund) ===")
-    _write(sponsor_cl, tranche_addr, "open_waterfall", ["wf-2", "404 & Residual Refund", 50, 900, 300], "wf2_open", records, value=500)
-    _write(c404_cl, tranche_addr, "register_tranche", ["wf-2", "T404", 1, 300, COV_TEXT, missing_404], "wf2_reg_T404", records, value=50)
-    _write(c2_cl, tranche_addr, "register_tranche", ["wf-2", "T2", 2, 300, COV_TEXT, fixtures["tranche_t2_compliant.md"]], "wf2_reg_T2", records, value=50)
+    _write(sponsor_cl, tranche_addr, "open_waterfall", ["wf-2", "404 & Residual Refund", COV_TEXT, 50, 900, 300], "wf2_open", records, value=500)
+    _write(sponsor_cl, tranche_addr, "define_tranche", ["wf-2", "T404", c404_ac.address, 1, 300], "wf2_define_T404", records)
+    _write(sponsor_cl, tranche_addr, "define_tranche", ["wf-2", "T2", c2_ac.address, 2, 300], "wf2_define_T2", records)
+    _write(c404_cl, tranche_addr, "submit_tranche_report", ["wf-2", "T404", missing_404], "wf2_submit_T404", records, value=50)
+    _write(c2_cl, tranche_addr, "submit_tranche_report", ["wf-2", "T2", fixtures["tranche_t2_compliant.md"]], "wf2_submit_T2", records, value=50)
     _write(sponsor_cl, tranche_addr, "freeze_waterfall", ["wf-2"], "wf2_freeze", records)
     _write(out_cl, tranche_addr, "expire_waterfall", ["wf-2"], "wf2_guard_reject_premature_expire", records, expected_failure=True)
     _write(out_cl, tranche_addr, "evaluate_tranche", ["wf-2", "T404"], "wf2_eval_T404_1tx", records)
@@ -336,6 +349,7 @@ def main() -> None:
     acct_final = _read(sponsor_cl, tranche_addr, "get_accounting_state", [])
     native_bal = int(_send_with_retry(lambda: sponsor_cl.get_balance(tranche_addr)))
     assert acct_final["conservation_ok"] is True
+    assert acct_final["active_waterfall_count"] == 0
     assert acct_final["total_locked_wei"] == 0
     assert acct_final["total_withdrawable_wei"] == 0
     assert native_bal == 0
