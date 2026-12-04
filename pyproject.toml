@@ -1,0 +1,9 @@
+[project]
+name = "tranche"
+version = "0.1.0"
+description = "Covenant-Gated Priority Waterfall & Breach Subordination Intelligent Contract on GenLayer"
+requires-python = ">=3.11"
+
+[tool.pytest.ini_options]
+testpaths = ["tests/direct"]
+addopts = "-ra"
